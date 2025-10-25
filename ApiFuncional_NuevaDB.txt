@@ -1,0 +1,264 @@
+from flask import Flask, request, jsonify
+import pyodbc
+from datetime import datetime
+from flask_cors import CORS
+from decimal import Decimal
+
+app = Flask(__name__)
+# Permitir CORS para que React pueda hablar con Flask
+CORS(app) 
+
+SERVER = 'LAPTOP-G5N5GJQH' 
+DATABASE = 'GERSA'
+USERNAME = 'sa' 
+PASSWORD = 'Infr4.2025*'
+
+CONNECTION_STRING = (
+    f'DRIVER={{ODBC Driver 17 for SQL Server}};'
+    f'SERVER={SERVER};'
+    f'DATABASE={DATABASE};'
+    f'UID={USERNAME};'
+    f'PWD={PASSWORD};'
+)
+
+def get_db_connection():
+    """Establece y devuelve la conexión a la base de datos."""
+    try:
+        conn = pyodbc.connect(CONNECTION_STRING)
+        return conn
+    except pyodbc.Error as ex:
+        sqlstate = ex.args[0]
+        return f"Error de conexión a la base de datos: {sqlstate}"
+
+def get_column_names(cursor):
+    """Obtiene los nombres de las columnas del resultado de la consulta."""
+    return [column[0] for column in cursor.description]
+
+def row_to_dict(row, columns):
+    """Convierte una fila de pyodbc a un diccionario, manejando tipos para JSON."""
+    result = {}
+    for i, col_name in enumerate(columns):
+        value = row[i]
+        # Conversión de tipos de datos para JSON
+        if isinstance(value, datetime):
+            result[col_name] = value.isoformat()
+        elif isinstance(value, Decimal):
+            result[col_name] = float(value) # Convertir Decimal a float
+        else:
+            result[col_name] = value
+    return result
+
+# =================================================================
+#  MÓDULO DE RECURSOS HUMANOS (EMPLEADOS)
+# =================================================================
+
+def generate_next_empleado_id(conn, fecha_nacimiento):
+    """Genera el EmpleadoID consecutivo basado en el formato 00YY###."""
+    try:
+        cursor = conn.cursor()
+        # La fecha debe venir en formato 'YYYY-MM-DD'
+        year = datetime.strptime(fecha_nacimiento, '%Y-%m-%d').year
+        short_year = str(year)[-2:]
+        prefix = f'00{short_year}'
+
+        query = """
+        SELECT ISNULL(MAX(CAST(SUBSTRING(EmpleadoID, 5, 3) AS INT)), 0)
+        FROM Empleados
+        WHERE EmpleadoID LIKE ? + '%'
+        """
+        cursor.execute(query, prefix)
+        max_sequence = cursor.fetchone()[0]
+
+        next_sequence = max_sequence + 1
+        formatted_sequence = str(next_sequence).zfill(3)
+
+        return f"{prefix}{formatted_sequence}"
+    except Exception as e:
+        raise Exception(f"Error generando EmpleadoID: {e}")
+
+@app.route('/api/empleados', methods=['GET', 'POST'])
+def empleados_handler():
+    conn = get_db_connection()
+    if isinstance(conn, str):
+        return jsonify({"message": conn}), 500
+
+    if request.method == 'GET':
+        # --- LÓGICA GET (Cargar Empleados) ---
+        try:
+            cursor = conn.cursor()
+            # Selecciona todos los campos necesarios para React
+            cursor.execute("SELECT EmpleadoID, Nombre, Apellido, Puesto, Salario, Moneda, FechaNacimiento, Calle, Colonia, Municipio, Estado, TipoContrato, CentroCostos, Zona FROM Empleados ORDER BY EmpleadoID DESC")
+            
+            columns = get_column_names(cursor)
+            empleados = [row_to_dict(row, columns) for row in cursor.fetchall()]
+
+            return jsonify({"empleados": empleados}), 200
+
+        except Exception as e:
+            print(f"Error al obtener empleados: {e}")
+            return jsonify({"message": f"Error interno del servidor al obtener datos: {e}"}), 500
+        finally:
+            conn.close()
+
+    elif request.method == 'POST':
+        # --- LÓGICA POST (Insertar Empleado) ---
+        data = request.json
+        required_fields = ['Nombre', 'Apellido', 'Puesto', 'Salario', 'FechaNacimiento']
+        if not all(field in data for field in required_fields):
+            return jsonify({"message": "Faltan campos obligatorios"}), 400
+
+        try:
+            empleado_id = generate_next_empleado_id(conn, data['FechaNacimiento'])
+            
+            fields = [
+                "EmpleadoID", "Nombre", "Apellido", "Puesto", "Email", "Salario", 
+                "FechaContratacion", "FechaNacimiento", "Calle", "Colonia", "Municipio", 
+                "Estado", "TipoContrato", "Moneda", "CentroCostos", "Zona"
+            ]
+            
+            values = [
+                empleado_id, data.get('Nombre'), data.get('Apellido'), data.get('Puesto'), 
+                data.get('Email'), data.get('Salario'), datetime.now(), data.get('FechaNacimiento'),
+                data.get('Calle'), data.get('Colonia'), data.get('Municipio'), data.get('Estado'), 
+                data.get('TipoContrato'), data.get('Moneda'), data.get('CentroCostos'), data.get('Zona')
+            ]
+            
+            columns = ', '.join(fields)
+            placeholders = ', '.join('?' * len(fields))
+            
+            sql = f"INSERT INTO Empleados ({columns}) VALUES ({placeholders})"
+            
+            cursor = conn.cursor()
+            cursor.execute(sql, values)
+            conn.commit()
+
+            return jsonify({"message": "Empleado insertado con éxito", "id": empleado_id, "name": f"{data['Nombre']} {data['Apellido']}"}), 201
+
+        except pyodbc.IntegrityError as e:
+            return jsonify({"message": f"Error de integridad en la base de datos: {e.args[0]}"}), 409
+        except Exception as e:
+            return jsonify({"message": f"Error interno del servidor: {e}"}), 500
+        finally:
+            conn.close()
+
+# =================================================================
+#  MÓDULO DE CONTABILIDAD (CUENTAS)
+# =================================================================
+
+@app.route('/api/contabilidad/cuentas', methods=['GET', 'POST'])
+def cuentas_handler():
+    conn = get_db_connection()
+    if isinstance(conn, str):
+        return jsonify({"message": conn}), 500
+
+    if request.method == 'GET':
+        # --- LÓGICA GET (Cargar Cuentas) ---
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT IDCuenta, NombreCuenta, Tipo, SaldoInicial FROM CuentasContables ORDER BY IDCuenta")
+            
+            columns = get_column_names(cursor)
+            cuentas = [row_to_dict(row, columns) for row in cursor.fetchall()]
+
+            return jsonify({"cuentas": cuentas}), 200
+
+        except Exception as e:
+            print(f"Error al obtener cuentas: {e}")
+            return jsonify({"message": f"Error al obtener cuentas contables: {e}"}), 500
+        finally:
+            conn.close()
+
+    elif request.method == 'POST':
+        # --- LÓGICA POST (Crear Nueva Cuenta) ---
+        data = request.json
+        required_fields = ['IDCuenta', 'NombreCuenta', 'Tipo', 'SaldoInicial']
+        if not all(field in data for field in required_fields):
+            return jsonify({"message": "Faltan campos obligatorios para la cuenta"}), 400
+
+        try:
+            sql = "INSERT INTO CuentasContables (IDCuenta, NombreCuenta, Tipo, SaldoInicial) VALUES (?, ?, ?, ?)"
+            values = (data['IDCuenta'], data['NombreCuenta'], data['Tipo'], data['SaldoInicial'])
+            
+            cursor = conn.cursor()
+            cursor.execute(sql, values)
+            conn.commit()
+
+            return jsonify({"message": "Cuenta creada con éxito", "id": data['IDCuenta']}), 201
+        except pyodbc.IntegrityError:
+            return jsonify({"message": f"Error: La cuenta ID {data['IDCuenta']} ya existe."}), 409
+        except Exception as e:
+            return jsonify({"message": f"Error al insertar cuenta: {e}"}), 500
+        finally:
+            conn.close()
+
+# =================================================================
+#  MÓDULO DE CONTABILIDAD (TRANSACCIONES)
+# =================================================================
+
+@app.route('/api/contabilidad/transacciones', methods=['GET', 'POST'])
+def transacciones_handler():
+    conn = get_db_connection()
+    if isinstance(conn, str):
+        return jsonify({"message": conn}), 500
+
+    if request.method == 'GET':
+        # --- LÓGICA GET (Cargar Transacciones) ---
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT T.IDTransaccion, T.Fecha, T.Descripcion, T.Monto, T.Tipo, C.NombreCuenta FROM Transacciones T JOIN CuentasContables C ON T.IDCuenta = C.IDCuenta ORDER BY T.Fecha DESC")
+            
+            columns = get_column_names(cursor)
+            transacciones = [row_to_dict(row, columns) for row in cursor.fetchall()]
+
+            return jsonify({"transacciones": transacciones}), 200
+
+        except Exception as e:
+            print(f"Error al obtener transacciones: {e}")
+            return jsonify({"message": f"Error al obtener transacciones: {e}"}), 500
+        finally:
+            conn.close()
+
+    elif request.method == 'POST':
+        # --- LÓGICA POST (Registrar Transacción) ---
+        data = request.json
+        required_fields = ['IDCuenta', 'Monto', 'Tipo', 'Descripcion']
+        if not all(field in data for field in required_fields):
+            return jsonify({"message": "Faltan campos obligatorios para la transacción"}), 400
+
+        try:
+            sql = "INSERT INTO Transacciones (IDCuenta, Fecha, Monto, Tipo, Descripcion) VALUES (?, ?, ?, ?, ?)"
+            values = (data['IDCuenta'], datetime.now(), data['Monto'], data['Tipo'], data['Descripcion'])
+            
+            cursor = conn.cursor()
+            cursor.execute(sql, values)
+            conn.commit()
+
+            return jsonify({"message": "Transacción registrada con éxito"}), 201
+        except Exception as e:
+            return jsonify({"message": f"Error al registrar transacción: {e}"}), 500
+        finally:
+            conn.close()
+
+
+# =================================================================
+#  RUTAS DE PRUEBA Y EJECUCIÓN
+# =================================================================
+
+@app.route('/')
+def home():
+    return "API GERSA NATIVA - En funcionamiento."
+
+@app.route('/api/test-db', methods=['GET'])
+def test_db():
+    """Ruta para probar la conexión a la base de datos."""
+    conn = get_db_connection()
+    if isinstance(conn, str):
+        return jsonify({"status": "error", "message": conn}), 500
+    else:
+        conn.close()
+        return jsonify({"status": "ok", "message": "Conexión a SQL Server exitosa."})
+
+
+if __name__ == '__main__':
+    # Usamos host='0.0.0.0' para que sea accesible desde React
+    app.run(host='0.0.0.0', port=5000, debug=True)
